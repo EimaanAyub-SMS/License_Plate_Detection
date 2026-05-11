@@ -1,0 +1,21 @@
+version: '3.8'
+
+services:
+  anpr-app:
+    build: .
+    container_name: anpr_production
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./.env:/app/.env
+      - ./anpr_database.db:/app/anpr_database.db
+      - ./detections_crops:/app/detections_crops
+      - ./app.log:/app/app.log
+    restart: always
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

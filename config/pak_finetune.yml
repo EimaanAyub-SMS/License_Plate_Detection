@@ -1,0 +1,94 @@
+Global:
+  use_gpu: false
+  epoch_num: 100
+  log_smooth_window: 20
+  print_batch_step: 10
+  save_model_dir: D:\License_Plate_Detection\output\pak_plates_v2
+  save_epoch_step: 10
+  eval_batch_step:
+  - 0
+  - 50
+  cal_metric_during_train: true
+  pretrained_model: null
+  checkpoints: null
+  save_inference_dir: D:\License_Plate_Detection\output\pak_plates_v2\inference
+  use_visualdl: false
+  character_dict_path: D:\License_Plate_Detection\PaddleOCR_src\ppocr\utils\en_dict.txt
+  character_type: en
+  max_text_length: 12
+  infer_mode: false
+  use_space_char: false
+  distributed: false
+Optimizer:
+  name: Adam
+  beta1: 0.9
+  beta2: 0.999
+  lr:
+    learning_rate: 0.0005
+Architecture:
+  model_type: rec
+  algorithm: CRNN
+  Transform: null
+  Backbone:
+    name: MobileNetV3
+    scale: 0.5
+    model_name: small
+  Head:
+    name: CTCHead
+Loss:
+  name: CTCLoss
+PostProcess:
+  name: CTCLabelDecode
+Metric:
+  name: RecMetric
+  main_indicator: acc
+Train:
+  dataset:
+    name: SimpleDataSet
+    data_dir: D:\License_Plate_Detection\fine_tune_dataset\train
+    label_file_list:
+    - D:\License_Plate_Detection\fine_tune_dataset\train_list.txt
+    transforms:
+    - DecodeImage:
+        img_mode: BGR
+        channel_first: false
+    - RecResizeImg:
+        image_shape:
+        - 3
+        - 48
+        - 320
+    - KeepKeys:
+        keep_keys:
+        - image
+        - label
+        - length
+  loader:
+    shuffle: true
+    batch_size_per_card: 8
+    drop_last: true
+    num_workers: 0
+Eval:
+  dataset:
+    name: SimpleDataSet
+    data_dir: D:\License_Plate_Detection\fine_tune_dataset\val
+    label_file_list:
+    - D:\License_Plate_Detection\fine_tune_dataset\val_list.txt
+    transforms:
+    - DecodeImage:
+        img_mode: BGR
+        channel_first: false
+    - RecResizeImg:
+        image_shape:
+        - 3
+        - 48
+        - 320
+    - KeepKeys:
+        keep_keys:
+        - image
+        - label
+        - length
+  loader:
+    shuffle: false
+    drop_last: false
+    batch_size_per_card: 8
+    num_workers: 0
