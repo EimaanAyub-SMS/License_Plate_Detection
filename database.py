@@ -39,6 +39,7 @@ async def init_db():
                 confidence REAL,
                 crop_path TEXT,
                 camera_id TEXT DEFAULT 'Unknown',
+                vehicle_type TEXT DEFAULT 'Car',
                 FOREIGN KEY (vehicle_id) REFERENCES vehicles(id)
             )
         ''')
@@ -61,9 +62,13 @@ async def init_db():
             )
         ''')
 
-        # Migrate existing DB: add camera_id to detections if it doesn't exist yet
+        # Migrate existing DB: add camera_id and vehicle_type to detections if they don't exist yet
         try:
             await db.execute("ALTER TABLE detections ADD COLUMN camera_id TEXT DEFAULT 'Unknown'")
+        except Exception:
+            pass  # Column already exists
+        try:
+            await db.execute("ALTER TABLE detections ADD COLUMN vehicle_type TEXT DEFAULT 'Car'")
         except Exception:
             pass  # Column already exists
 
@@ -95,7 +100,7 @@ async def get_vehicle_info(plate_text: str):
         ''', (plate_text,)) as cursor:
             return await cursor.fetchone()
 
-async def log_detection_event(plate_text: str, confidence: float, crop_path: str = None, camera_id: str = "Unknown"):
+async def log_detection_event(plate_text: str, confidence: float, crop_path: str = None, camera_id: str = "Unknown", vehicle_type: str = "Car"):
     """Log a detection event, linking to vehicle if known."""
     async with aiosqlite.connect(DB_PATH) as db:
         # Try to find vehicle record
@@ -104,11 +109,11 @@ async def log_detection_event(plate_text: str, confidence: float, crop_path: str
             vehicle_id = row[0] if row else None
             
         await db.execute('''
-            INSERT INTO detections (vehicle_id, plate_text, confidence, crop_path, camera_id)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (vehicle_id, plate_text, confidence, crop_path, camera_id))
+            INSERT INTO detections (vehicle_id, plate_text, confidence, crop_path, camera_id, vehicle_type)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (vehicle_id, plate_text, confidence, crop_path, camera_id, vehicle_type))
         await db.commit()
-        logger.info(f"Event Logged: {plate_text} (Conf: {confidence:.2f}, Cam: {camera_id})")
+        logger.info(f"Event Logged: {plate_text} (Type: {vehicle_type}, Conf: {confidence:.2f}, Cam: {camera_id})")
 
 async def get_recent_events(seconds: int = 60):
     """Fetch plates logged in the last N seconds.
@@ -146,3 +151,79 @@ async def log_review_sample(image_path, prediction, confidence, fuzzy_score, tra
         ''', (image_path, prediction, confidence, fuzzy_score, track_id, camera_id, model_v))
         await db.commit()
         logger.info(f"Active Learning: Sample queued for review (Track: {track_id}, Cam: {camera_id})")
+
+async def get_all_owners():
+    """Fetch all owners from the database."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM owners ORDER BY name ASC") as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+async def add_owner(name: str, contact: str = None):
+    """Add a new owner and return their ID."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "INSERT INTO owners (name, contact) VALUES (?, ?)",
+            (name, contact)
+        )
+        await db.commit()
+        return cursor.lastrowid
+
+async def register_vehicle(plate_number: str, owner_name: str = None, contact: str = None, is_blacklisted: bool = False):
+    """Register or update a vehicle and its owner's details."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        owner_id = None
+        if owner_name:
+            # Find or create owner
+            async with db.execute("SELECT id FROM owners WHERE name = ?", (owner_name,)) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    owner_id = row[0]
+                    # Update contact info if provided
+                    if contact:
+                        await db.execute("UPDATE owners SET contact = ? WHERE id = ?", (contact, owner_id))
+                else:
+                    cursor = await db.execute("INSERT INTO owners (name, contact) VALUES (?, ?)", (owner_name, contact))
+                    owner_id = cursor.lastrowid
+
+        # Check if vehicle exists
+        async with db.execute("SELECT id FROM vehicles WHERE plate_number = ?", (plate_number,)) as cursor:
+            row = await cursor.fetchone()
+            if row:
+                await db.execute(
+                    "UPDATE vehicles SET owner_id = ?, is_blacklisted = ? WHERE plate_number = ?",
+                    (owner_id, 1 if is_blacklisted else 0, plate_number)
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO vehicles (plate_number, owner_id, is_blacklisted) VALUES (?, ?, ?)",
+                    (plate_number, owner_id, 1 if is_blacklisted else 0)
+                )
+        await db.commit()
+
+async def delete_vehicle(plate_number: str):
+    """Delete a vehicle registration."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM vehicles WHERE plate_number = ?", (plate_number,))
+        await db.commit()
+
+async def delete_owner(owner_id: int):
+    """Delete an owner and unmatch their vehicles."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE vehicles SET owner_id = NULL WHERE owner_id = ?", (owner_id,))
+        await db.execute("DELETE FROM owners WHERE id = ?", (owner_id,))
+        await db.commit()
+
+async def get_registered_vehicles():
+    """Fetch all registered vehicles with owner info."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute('''
+            SELECT v.*, o.name as owner_name, o.contact as owner_contact
+            FROM vehicles v
+            LEFT JOIN owners o ON v.owner_id = o.id
+            ORDER BY v.plate_number ASC
+        ''') as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]

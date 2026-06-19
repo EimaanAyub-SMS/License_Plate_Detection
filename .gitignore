@@ -158,3 +158,11 @@ anpr_finetune_dataset.zip
 yolov8n.pt
 *.pt
 settings.json
+scratch/
+model/
+*.onnx
+*.onnx.data
+*.zip
+*.log*
+
+

@@ -45,13 +45,13 @@ def parse_boxes(results):
         detections.append({"bbox": [x1, y1, x2, y2], "conf": conf, "track_id": track_id})
     return detections
 
-def draw_bbox(frame, bbox, track_id, plate_text, owner, plate_crop=None, is_placeholder=False):
+def draw_bbox(frame, bbox, track_id, plate_text, owner, plate_crop=None, is_placeholder=False, plate_bbox=None):
     """Draw a premium, high-tech surveillance overlay."""
     x1, y1, x2, y2 = map(int, bbox)
     h_frame, w_frame = frame.shape[:2]
     
     # 1. Professional Styling
-    # Thin blue for tracking, Thick glowing green for identified plates
+    # Thin blue/orange for tracking, Thick glowing green for identified plates
     color = (255, 180, 50) if is_placeholder else (0, 255, 100)
     thickness = 1 if is_placeholder else 2
     
@@ -87,6 +87,16 @@ def draw_bbox(frame, bbox, track_id, plate_text, owner, plate_crop=None, is_plac
     cv2.rectangle(frame, (x1, text_y - th - 5), (x1 + tw + 10, text_y + 5), label_color, 1)
     cv2.putText(frame, label, (x1 + 5, text_y), cv2.FONT_HERSHEY_DUPLEX, 0.5, (255, 255, 255), 1)
 
+    # 2.5 Draw a thin sub-box around the license plate if available
+    if plate_bbox is not None:
+        px_x1, py_y1, px_x2, py_y2 = map(int, plate_bbox)
+        # Ensure plate coordinates are within frame before drawing
+        px_x1 = max(0, min(px_x1, w_frame - 1))
+        py_y1 = max(0, min(py_y1, h_frame - 1))
+        px_x2 = max(0, min(px_x2, w_frame - 1))
+        py_y2 = max(0, min(py_y2, h_frame - 1))
+        cv2.rectangle(frame, (px_x1, py_y1), (px_x2, py_y2), color, 1)
+
     # 3. Enhanced Picture-in-Picture (PiP) for the Plate
     if plate_crop is not None and plate_crop.size > 0:
         try:
@@ -95,9 +105,13 @@ def draw_bbox(frame, bbox, track_id, plate_text, owner, plate_crop=None, is_plac
             target_h = int(ch * (target_w / cw))
             crop_resized = cv2.resize(plate_crop, (target_w, target_h))
             
-            # Position PiP at the top right of the vehicle box
-            px1 = min(x2 + 5, w_frame - target_w - 5)
-            py1 = max(y1, 5)
+            # Position PiP below the vehicle box, aligned to its left edge
+            px1 = max(5, min(x1, w_frame - target_w - 5))
+            py1 = y2 + 10
+            
+            # If it goes off the bottom of the screen, put it above the vehicle box instead
+            if py1 + target_h + 20 > h_frame:
+                py1 = max(5, y1 - target_h - 35)
             
             # Background for PiP
             cv2.rectangle(frame, (px1-2, py1-2), (px1+target_w+2, py1+target_h+20), (30, 30, 30), -1)

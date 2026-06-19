@@ -13,6 +13,7 @@ os.environ["FLAGS_use_mkldnn"] = "0"
 os.environ["FLAGS_enable_onednn"] = "0"
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 
 # Force it into the environment for all child processes too
 for key in ["FLAGS_enable_pir_api", "FLAGS_enable_pir_in_executor", "FLAGS_use_onednn"]:
@@ -38,8 +39,8 @@ try:
         "FLAGS_enable_pir_api": False,
         "FLAGS_enable_pir_in_executor": False
     })
-except:
-    pass
+except Exception as e:
+    print(f"[WARN] Paddle init warning: {e}")
 
 # Global Constants from .env
 import json
@@ -48,14 +49,11 @@ SETTINGS_FILE = "settings.json"
 # --- Camera Configuration ---
 # Support for multiple cameras via a dictionary
 CAMERAS = {
-    "Camera_1": os.getenv("RTSP_URL_1", os.getenv("RTSP_URL")),
-    "Camera_2": os.getenv("RTSP_URL_2")
+    "Camera_1": os.getenv("RTSP_URL_1", os.getenv("RTSP_URL"))
 }
 
-# Mapping for high-resolution mainstream capture
-MAIN_STREAMS = {
-    "Camera_2": os.getenv("RTSP_URL_2_MAIN")
-}
+# No secondary mainstream streams
+MAIN_STREAMS = {}
 
 DATASET_DIR = "dataset"
 for sub in ["images", "labels"]:
@@ -83,8 +81,8 @@ def load_settings(camera_id="Camera_1", force_refresh=False):
                     "roi_zone": camera_settings.get("roi_zone", default_roi),
                     "detection_enabled": camera_settings.get("detection_enabled", default_enabled)
                 }
-        except:
-            pass
+        except Exception as e:
+            print(f"[WARN] Could not load settings.json: {e}")
             
     _settings_cache[camera_id] = res
     return res

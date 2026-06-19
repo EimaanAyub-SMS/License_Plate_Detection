@@ -12,6 +12,8 @@ import cv2
 import config
 from logger_config import logger
 
+import threading
+
 class Detector:
     def __init__(self, plate_model_path: str, conf_thresh: float = 0.2):
         # Load models from config paths
@@ -22,6 +24,9 @@ class Detector:
         # COCO classes for vehicles: 2 (car), 3 (motorcycle), 5 (bus), 7 (truck)
         self.vehicle_classes = [2, 3, 5, 7]
         self.plate_crop_padding = 0.12 # 12% expansion on each side
+        
+        # Lock to prevent PyTorch/MKL thread thrashing when multiple cars are processed concurrently
+        self.yolo_lock = threading.Lock()
 
     def expand_bbox(self, x1, y1, x2, y2, frame_w, frame_h):
         """Expand bounding box by padding to ensure edge characters aren't clipped."""
@@ -82,7 +87,7 @@ class Detector:
             for box in res.boxes:
                 # Get local coordinates on the resized tracking image
                 lx1, ly1, lx2, ly2 = box.xyxy[0].tolist()
-                conf = float(box.conf[0])
+                box_conf = float(box.conf[0])  # LOGIC-05: renamed to avoid shadowing conf_thresh
                 
                 # Scale back to roi_crop coordinates
                 rx1, ry1, rx2, ry2 = lx1 * scale_x, ly1 * scale_y, lx2 * scale_x, ly2 * scale_y
@@ -91,31 +96,39 @@ class Detector:
                 gx1, gy1, gx2, gy2 = rx1 + cx1, ry1 + cy1, rx2 + cx1, ry2 + cy1
                 
                 # 5. Strict Point-in-Polygon Filter
-                # Check if the base (bottom-center) of the vehicle is inside the polygon
-                # This is more accurate for road-level detection zones.
+                # Check if either the bottom-center (tire contact) or body center is inside the polygon.
+                # This is highly robust for boundary cases and motorcycles.
                 base_x, base_y = (gx1 + gx2) / 2, gy2
-                is_inside = cv2.pointPolygonTest(roi_pts, (base_x, base_y), False) >= 0
+                center_x, center_y = (gx1 + gx2) / 2, (gy1 + gy2) / 2
+                
+                is_inside = (cv2.pointPolygonTest(roi_pts, (base_x, base_y), False) >= 0 or
+                             cv2.pointPolygonTest(roi_pts, (center_x, center_y), False) >= 0)
                 
                 if is_inside:
-                    # Get track ID
+                    # Get track ID and class ID
                     track_id = -1
                     if hasattr(box, "id") and box.id is not None:
                         track_id = int(box.id[0])
                     
+                    class_id = int(box.cls[0]) if hasattr(box, "cls") and box.cls is not None else 2
+                    
                     detections.append({
                         "bbox": [gx1, gy1, gx2, gy2],
-                        "conf": conf,
-                        "track_id": track_id
+                        "conf": box_conf,
+                        "track_id": track_id,
+                        "class_id": class_id
                     })
                 
         return detections
 
-    def detect_plates(self, frame: np.ndarray, imgsz: int = 640):
+    def detect_plates(self, frame: np.ndarray, imgsz: int = 640, conf: float = None):
         """Detect license plates."""
-        results = self.plate_model.predict(
-            frame, 
-            conf=self.conf_thresh,
-            imgsz=imgsz,
-            verbose=False
-        )
+        target_conf = conf if conf is not None else self.conf_thresh
+        with self.yolo_lock:
+            results = self.plate_model.predict(
+                frame, 
+                conf=target_conf,
+                imgsz=imgsz,
+                verbose=False
+            )
         return results[0]

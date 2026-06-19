@@ -1,83 +1,188 @@
-# Deep-Surveillance ANPR System
+# 🚗 ANPR — Automatic Number Plate Recognition System
 
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![YOLOv8](https://img.shields.io/badge/Object%20Detection-YOLOv8-red)](https://github.com/ultralytics/ultralytics)
-[![PaddleOCR](https://img.shields.io/badge/OCR-PaddleOCR-orange)](https://github.com/PaddlePaddle/PaddleOCR)
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688)](https://fastapi.tiangolo.com/)
-
-A production-grade Automatic Number Plate Recognition (ANPR) system designed for real-time surveillance, featuring multi-camera support, active learning pipelines, and high-performance tracking.
-
-## 🚀 Key Features
-
-- **Multi-Camera RTSP Streaming**: Connect and process multiple high-definition camera feeds concurrently.
-- **YOLOv8 Detection & Tracking**: Real-time vehicle detection and robust BoTSORT/ByteTrack tracking.
-- **High-Accuracy OCR**: Powered by PaddleOCR for reliable character extraction in diverse lighting conditions.
-- **Intelligent ROI Filtering**: Customizable Region of Interest (ROI) with strict "Plate-in-Polygon" validation to eliminate false positives.
-- **Active Learning Pipeline**: Automatically flags borderline detections for human review to continuously improve model accuracy.
-- **Real-time Web Dashboard**: Interactive FastAPI-based dashboard for live monitoring and system configuration.
-- **Database Integration**: Full event logging with SQLite/PostgreSQL support, including plate crops and timestamps.
-- **Telegram Alerts**: Instant notifications for blacklisted vehicles or security events.
-
-## 🛠 Tech Stack
-
-- **Core**: Python 3.11+
-- **AI/ML**: Ultralytics (YOLOv8), PaddlePaddle, PaddleOCR
-- **Backend**: FastAPI, Uvicorn
-- **Computer Vision**: OpenCV, VidGear
-- **Database**: SQL-Alchemy, Aiosqlite
-- **Frontend**: HTML5, CSS3 (Vanilla), JavaScript (WebSockets for real-time updates)
-
-## 📦 Installation
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/EimaanAyub-SMS/License_Plate_Detection.git
-   cd License_Plate_Detection
-   ```
-
-2. **Create a virtual environment**:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows use: venv\Scripts\activate
-   ```
-
-3. **Install dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **Environment Setup**:
-   Create a `.env` file in the root directory and configure your RTSP streams and paths:
-   ```env
-   RTSP_URL=rtsp://your_camera_stream
-   PLATE_MODEL_PATH=model/best.pt
-   DB_PATH=anpr_database.db
-   ```
-
-## 🚦 Usage
-
-Start the main application:
-```bash
-python main.py
-```
-The dashboard will be available at `http://localhost:8000`.
-
-## 📂 Project Structure
-
-- `main.py`: Application entry point and API routes.
-- `detector.py`: YOLOv8 vehicle and plate detection logic.
-- `ocr.py`: PaddleOCR integration and plate text extraction.
-- `camera.py`: Robust RTSP frame acquisition.
-- `database.py`: Async database operations and event logging.
-- `utils.py`: High-performance drawing utilities and geometry filters.
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## 📄 License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
+A production-grade, multi-camera ANPR surveillance system built on YOLOv8 + PaddleOCR, exposing a FastAPI REST interface and real-time MJPEG web dashboard.
 
 ---
-Developed by [Eimaan Ayub](https://github.com/EimaanAyub-SMS)
+
+## What It Does
+
+| Feature | Detail |
+|---|---|
+| Vehicle detection | YOLOv8n COCO model — cars, bikes, buses, trucks |
+| Plate detection | Custom YOLOv8 model (`combinedlicensebest.pt`) |
+| OCR | PaddleOCR (English, CPU-optimised) with Pakistani plate post-processing |
+| Multi-camera | Up to N RTSP streams, each with independent ROI, state, and tracking |
+| Active Learning | Borderline detections auto-queued for human review and fine-tune dataset |
+| Alerts | Telegram push notification on blacklisted vehicles |
+| Dashboard | Live MJPEG stream with overlay, detection sidebar, ROI config UI |
+
+---
+
+## Input / Output
+
+### Realtime stream (primary mode)
+- **Input:** RTSP URLs configured in `.env`
+- **Output:** Annotated MJPEG stream at `GET /stream/{camera_id}`
+
+### REST API (single image)
+```
+POST /api/anpr/detect
+Content-Type: application/json
+
+{ "image": "<base64-encoded JPEG/PNG>" }
+```
+
+**Response:**
+```json
+{
+  "plate": "ABC-1234",
+  "confidence": 0.91,
+  "bbox": [120, 45, 310, 95],
+  "valid": true,
+  "processed_image_url": "/api/image?path=detections_crops/ABC-1234_1715123456.jpg"
+}
+```
+On no detection:
+```json
+{ "plate": null, "confidence": 0.0, "bbox": null, "valid": false }
+```
+
+### Bulk Test Upload
+```
+POST /api/test/bulk
+Content-Type: multipart/form-data
+files: [image1.jpg, image2.jpg, ...]
+```
+
+---
+
+## JSON Schema — Detection Event (Database)
+
+```json
+{
+  "id": 42,
+  "timestamp": "2025-05-13 10:30:00",
+  "plate_text": "LEE5852",
+  "confidence": 0.87,
+  "crop_path": "detections_crops/LEE5852_1715123456.jpg",
+  "camera_id": "Camera_1",
+  "vehicle_id": 7
+}
+```
+
+---
+
+## Installation
+
+### Prerequisites
+- Python 3.10+
+- NVIDIA GPU (optional — CPU-only is fully supported)
+- FFmpeg on PATH (for RTSP via VidGear)
+
+### Steps
+
+```bash
+# 1. Clone and enter directory
+cd License_Plate_Detection
+
+# 2. Create virtual environment
+python -m venv venv
+venv\Scripts\activate          # Windows
+# source venv/bin/activate     # Linux/Mac
+
+# 3. Install dependencies
+pip install -r requirements.txt
+
+# 4. Configure environment
+copy .env.example .env
+# Edit .env with your RTSP URLs, model paths, Telegram credentials
+
+# 5. Place model files
+#    - model/combinedlicensebest.pt  (custom plate model)
+#    - yolov8n.pt                    (downloaded automatically by ultralytics)
+
+# 6. Run
+python main.py
+# Dashboard → http://localhost:8000
+# API docs  → http://localhost:8000/docs
+```
+
+### Docker
+
+```bash
+docker-compose up --build
+```
+
+---
+
+## Environment Variables
+
+See `.env.example` for the full list. Key variables:
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `RTSP_URL_1` | ✅ | — | Camera 1 substream RTSP URL |
+| `RTSP_URL_2` | ❌ | — | Camera 2 substream RTSP URL |
+| `RTSP_URL_2_MAIN` | ❌ | — | Camera 2 high-res mainstream URL |
+| `PLATE_MODEL_PATH` | ✅ | `model/combinedlicensebest.pt` | YOLOv8 plate detection model |
+| `COCO_MODEL_PATH` | ❌ | `yolov8n.pt` | YOLOv8 vehicle detection model |
+| `DB_PATH` | ❌ | `anpr_database.db` | SQLite database path |
+| `TELEGRAM_TOKEN` | ❌ | — | Telegram Bot API token |
+| `TELEGRAM_CHAT_ID` | ❌ | — | Telegram chat/group ID |
+| `DEBUG_MODE` | ❌ | `False` | Enable verbose OCR logging |
+| `LOG_FILE` | ❌ | `app.log` | Log file path |
+
+---
+
+## Testing Locally
+
+```bash
+# Single image via API
+curl -X POST http://localhost:8000/api/anpr/detect \
+  -H "Content-Type: application/json" \
+  -d '{"image": "<base64 string>"}'
+
+# Upload via browser
+# → http://localhost:8000/test
+
+# Health check
+curl http://localhost:8000/health
+```
+
+---
+
+## Known Limitations
+
+- OCR accuracy drops on plates at **>45° horizontal angle**
+- Plates smaller than ~**40×15 px** in the frame are unreliably detected
+- Only Pakistani plate formats (`AB1234`, `ABC1234`, `LE121234`) are validated — other regions will be rejected
+- CPU-only inference: expect ~3–5 FPS effective detection throughput per camera on a mid-range CPU
+- `RTSP_URL_2_MAIN` mainstream capture is only exposed through the Camera_2 UI button
+
+---
+
+## Architecture Overview
+
+```
+RTSP Streams
+    ↓ (Camera threads, VidGear)
+update_frame()
+    ↓
+input_queue (maxsize=1, latest-frame strategy)
+    ↓
+detection_worker (Thread)
+  → track_vehicles() [YOLOv8 COCO]
+  → detect_plates()  [YOLOv8 custom]
+  → ROI polygon check
+    ↓
+ocr_queue (maxsize=20)
+    ↓
+ocr_worker x2 (Threads)
+  → read_plate() [PaddleOCR + post-processing]
+  → cluster_reads() [fuzzy stabilization]
+    ↓
+handle_stabilized_plate() [asyncio]
+  → DB log → Telegram alert → Video clip
+    ↓
+StreamRenderer (Thread) → MJPEG → Browser
+```

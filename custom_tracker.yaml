@@ -3,7 +3,7 @@ track_high_thresh: 0.15   # Lowered from 0.25 to catch fast/blurry entry
 track_low_thresh: 0.05
 new_track_thresh: 0.15    # Lowered from 0.20
 track_buffer: 120         # Increased from 60 to survive occlusion/blur
-match_thresh: 0.9         # Increased from 0.8 for high-speed displacement
+match_thresh: 0.75         # Lowered from 0.9 for better track continuity and less ID fragmentation
 gmc_method: none
 cmc_method: none
 proximity_thresh: 0.5

@@ -1,6 +1,7 @@
 import config # Sets all stability flags and loads .env
 import argparse
 import datetime
+from zoneinfo import ZoneInfo
 import cv2
 import numpy as np
 import threading
@@ -8,13 +9,22 @@ import time
 import queue
 import os
 import asyncio
-from collections import Counter
+from collections import Counter, deque
+import base64
 from rapidfuzz import fuzz
 from fastapi import FastAPI, BackgroundTasks, File, UploadFile
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 import shutil
+import subprocess
+import sys
+
+# Pakistan Standard Time (UTC+5) — all timestamps use this timezone
+_PKT = ZoneInfo("Asia/Karachi")
+def now_pkt() -> datetime.datetime:
+    """Return current datetime in Pakistan Standard Time (Islamabad)."""
+    return datetime.datetime.now(_PKT)
 
 from camera import Camera
 from detector import Detector
@@ -22,9 +32,10 @@ from alerts import send_telegram_alert
 from utils import draw_bbox, parse_boxes, draw_roi, get_sharpness_score
 from recorder import VideoRecorder
 from logger_config import logger
-from database import init_db, log_detection_event, get_vehicle_info, get_recent_events, log_review_sample
+from database import init_db, log_detection_event, get_vehicle_info, get_recent_events, log_review_sample, get_all_owners, add_owner, register_vehicle, get_registered_vehicles, delete_owner, delete_vehicle
 from model_registry import ModelRegistry
 from ocr import read_plate, init_ocr
+from gate_manager import GateEventManager
 
 app = FastAPI(title="High-Performance ANPR System")
 
@@ -41,16 +52,85 @@ app.add_middleware(
 ai_processor = None
 camera_instance = None
 stream_renderer = None
+training_manager = None
+
+class TrainingManager:
+    def __init__(self):
+        self.process = None
+        self.status = "idle" # idle, training, completed, failed
+        self.logs = deque(maxlen=500)
+        self.start_time = None
+        self.thread = None
+
+    def _run_training(self):
+        self.status = "training"
+        self.start_time = time.time()
+        self.logs.append(f"[{now_pkt()}] Starting fine-tuning pipeline...")
+        
+        try:
+            # Launch finetune.py using the current python interpreter
+            cmd = [sys.executable, "finetune.py"]
+            self.process = subprocess.Popen(
+                cmd, 
+                stdout=subprocess.PIPE, 
+                stderr=subprocess.STDOUT, 
+                text=True, 
+                bufsize=1, 
+                universal_newlines=True
+            )
+            
+            for line in self.process.stdout:
+                self.logs.append(line.strip())
+                # Periodic log to file or console if needed
+            
+            self.process.wait()
+            if self.process.returncode == 0:
+                self.status = "completed"
+                self.logs.append(f"[{now_pkt()}] Training COMPLETED successfully.")
+            else:
+                self.status = "failed"
+                self.logs.append(f"[{now_pkt()}] Training FAILED with exit code {self.process.returncode}")
+                
+        except Exception as e:
+            self.status = "failed"
+            self.logs.append(f"[{now_pkt()}] Training ERROR: {str(e)}")
+        finally:
+            self.process = None
+
+    def start(self):
+        if self.status == "training":
+            return False
+        self.logs.clear()
+        self.thread = threading.Thread(target=self._run_training, daemon=True)
+        self.thread.start()
+        return True
+
+    def stop(self):
+        if self.process:
+            self.process.terminate()
+            self.status = "idle"
+            self.logs.append(f"[{now_pkt()}] Training STOPPED by user.")
+            return True
+        return False
+
+    def get_status(self):
+        return {
+            "status": self.status,
+            "logs": list(self.logs),
+            "uptime": int(time.time() - self.start_time) if self.start_time and self.status == "training" else 0
+        }
 
 class StreamRenderer:
     def __init__(self, fps=30):
         self.latest_jpegs = {} # Dictionary mapping camera_id -> jpeg_buffer
+        self.frame_ids = {} # Dictionary mapping camera_id -> frame_id (int)
         self.fps = fps
         self.running = True
         self.lock = threading.Lock()
         self.actual_fps = {} # Per-camera FPS
         self.frame_counts = {} # Per-camera counter for FPS calculation
         self.last_fps_time = time.time()
+        self.active_clients = {} # Dictionary mapping camera_id -> active client count
         self.thread = threading.Thread(target=self._render_loop, daemon=True)
         
     def start(self):
@@ -73,10 +153,11 @@ class StreamRenderer:
         with self.lock:
             for cam_id in config.CAMERAS.keys():
                 self.latest_jpegs[cam_id] = placeholder_bytes
+                self.frame_ids[cam_id] = 0
 
         while self.running:
             loop_start = time.time()
-            ts_text = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ts_text = now_pkt().strftime("%Y-%m-%d %H:%M:%S")
             
             if ai_processor is None:
                 time.sleep(0.5)
@@ -84,6 +165,14 @@ class StreamRenderer:
 
             for cam_id in config.CAMERAS.keys():
                 try:
+                    # Check if this camera has active streaming clients to conserve major CPU
+                    with self.lock:
+                        has_clients = self.active_clients.get(cam_id, 0) > 0
+                    
+                    if not has_clients:
+                        # Skip rendering if no one is watching
+                        continue
+                        
                     # 1. Grab latest data with a short lock
                     with ai_processor.lock:
                         frame = ai_processor.display_frames.get(cam_id)
@@ -102,10 +191,11 @@ class StreamRenderer:
                                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
                             cv2.putText(placeholder, ts_text, (100, 280), 
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-                            ret, buffer = cv2.imencode('.jpg', placeholder)
+                            ret, buffer = cv2.imencode('.jpg', placeholder, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                             if ret:
                                 with self.lock:
                                     self.latest_jpegs[cam_id] = buffer.tobytes()
+                                    self.frame_ids[cam_id] = self.frame_ids.get(cam_id, 0) + 1
                             continue
 
                         frame = frame.copy()
@@ -135,18 +225,26 @@ class StreamRenderer:
                         if bbox:
                             gx1, gy1, gx2, gy2 = bbox
                             scaled_bbox = [gx1*sx, gy1*sy, gx2*sx, gy2*sy]
+                            
+                            p_bbox = p.get("plate_bbox")
+                            scaled_p_bbox = None
+                            if p_bbox:
+                                pgx1, pgy1, pgx2, pgy2 = p_bbox
+                                scaled_p_bbox = [pgx1*sx, pgy1*sy, pgx2*sx, pgy2*sy]
+                                
                             is_placeholder = p.get('is_placeholder', False)
-                            draw_bbox(draw_f, scaled_bbox, cid, seen.get(cid), owner, plate_crop=crops.get(cid), is_placeholder=is_placeholder)
+                            draw_bbox(draw_f, scaled_bbox, cid, seen.get(cid), owner, plate_crop=crops.get(cid), is_placeholder=is_placeholder, plate_bbox=scaled_p_bbox)
                     
                     # 2.5 Add System Timestamp (Always fresh)
                     cv2.putText(draw_f, f"{cam_id} | {ts_text}", (20, 40), 
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
                     
-                    # 3. Encode to JPEG
-                    ret, buffer = cv2.imencode('.jpg', draw_f, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    # 3. Encode to JPEG (optimized quality to 75 to reduce size/latency)
+                    ret, buffer = cv2.imencode('.jpg', draw_f, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
                     if ret:
                         with self.lock:
                             self.latest_jpegs[cam_id] = buffer.tobytes()
+                            self.frame_ids[cam_id] = self.frame_ids.get(cam_id, 0) + 1
                             self.frame_counts[cam_id] = self.frame_counts.get(cam_id, 0) + 1
                     
                 except Exception as e:
@@ -162,14 +260,18 @@ class StreamRenderer:
                     self.frame_counts = {}
                 self.last_fps_time = now
 
-            time.sleep(1.0 / self.fps)
+            # Dynamic sleep to precisely target self.fps
+            elapsed = time.time() - loop_start
+            sleep_time = max(0.002, (1.0 / self.fps) - elapsed)
+            time.sleep(sleep_time)
 
     def get_latest_frame(self, camera_id):
         with self.lock:
-            return self.latest_jpegs.get(camera_id)
+            return self.latest_jpegs.get(camera_id), self.frame_ids.get(camera_id, 0)
 
 class ANPRSystem:
     def __init__(self, model_path, db_path, debug=False, conf_thresh=0.15):
+        self.gate_managers = {}
         self.detector = Detector(model_path, conf_thresh=conf_thresh)
         self.db_path = db_path
         self.debug = debug
@@ -193,6 +295,8 @@ class ANPRSystem:
         self.best_plate_crops = {}  # cam_id -> {track_id -> image}
         self.last_ocr_time = {}     # cam_id -> {track_id -> timestamp}
         self.frame_counts = {}      # track_id -> int (can stay global as it's a simple counter)
+        self.failed_ocr_attempts = {} # track_id -> int (failed OCR attempts count)
+        self.track_last_seen = {}   # cam_id -> {track_id -> timestamp}
         
         # Shared loop for background tasks (Started in a dedicated thread)
         self.loop = asyncio.new_event_loop()
@@ -205,20 +309,15 @@ class ANPRSystem:
         self.running = True
         self.lock = threading.Lock()
         
-        # Frame Buffer for Video Clips (Pre-trigger)
-        self.frame_buffer = []
-        self.buffer_max = 60 # ~3 seconds at 20fps
+        # Frame Buffer for Video Clips (Pre-trigger) — deque for O(1) eviction
+        self.buffer_max = 60  # ~3 seconds at 20fps
+        self.frame_buffer = deque(maxlen=self.buffer_max)
         
         # Queues
         self.input_queue = queue.Queue(maxsize=1)   # Latest frame for Detection (always newest)
         self.ocr_queue = queue.Queue(maxsize=20)    # Crops for OCR (20 slots feeds 2 worker threads)
         
-        # Mainstream (High-Res) Cameras for snapshots
-        self.mainstream_cams = {}
-        for cam_id, url in config.MAIN_STREAMS.items():
-            if url:
-                self.mainstream_cams[cam_id] = Camera(url)
-                logger.info(f"Mainstream (High-Res) connection established for {cam_id}")
+        # No mainstream/secondary cameras configured
 
         # Workers
         self.recorder = VideoRecorder(output_dir="recordings")
@@ -276,6 +375,7 @@ class ANPRSystem:
                             self.best_plate_crops.get(cam_id, {}).pop(sid, None)
                             self.stabilized_ids.get(cam_id, set()).discard(sid)
                             self.seen_ids.get(cam_id, set()).discard(sid)
+                            self.failed_ocr_attempts.pop(sid, None)
                             evicted += 1
 
                 if evicted:
@@ -302,159 +402,34 @@ class ANPRSystem:
         return top[0][0] if top else ""
 
     def detection_worker(self):
-        """High-speed detection worker using Latest-Frame strategy."""
-        logger.info("Detection worker started.")
+        """High-speed detection worker using GateEventManager."""
+        logger.info("Detection worker started with GateEventManager.")
         while self.running:
             try:
                 frame, camera_id = self.input_queue.get(timeout=1.0)
-                h, w, _ = frame.shape
                 
-                # Inference (ROI per camera)
+                # Load settings
                 settings = config.load_settings(camera_id)
-                if not settings["detection_enabled"]:
-                    continue # Skip this frame if detection is paused
+                if not settings.get("detection_enabled", True):
+                    continue
                 
-                # --- ROI SHIFT DETECTION ---
-                # If the ROI has changed, clear the state for this camera to prevent ID reuse/leakage
-                current_roi = settings["roi_zone"]
-                if camera_id in self.last_roi and self.last_roi[camera_id] != current_roi:
-                    logger.info(f"ROI Change detected for {camera_id}. Clearing local cache.")
-                    with self.lock:
-                        self.seen_plates[camera_id] = {}
-                        self.seen_crops[camera_id] = {}
-                        self.seen_owners[camera_id] = {}
-                        self.ocr_history[camera_id] = {}
-                        self.stabilized_ids[camera_id] = set()
-                        self.seen_ids[camera_id] = set()
-                        self.best_plate_scores[camera_id] = {}
-                        self.best_plate_crops[camera_id] = {}
-                        self.last_ocr_time[camera_id] = {}
-                        
-                        # Flush the OCR queue to drop stale frames from the old ROI
-                        while not self.ocr_queue.empty():
-                            try: self.ocr_queue.get_nowait()
-                            except: break
-                self.last_roi[camera_id] = current_roi
-                    
-                raw_vehicles = self.detector.track_vehicles(frame, roi_zone=current_roi, conf_thresh=0.15)
+                # Get or create GateEventManager for this camera
+                if camera_id not in self.gate_managers:
+                    self.gate_managers[camera_id] = GateEventManager(parent=self, camera_id=camera_id)
                 
-                current_plates = []
-                for v in raw_vehicles:
-                    vx1, vy1, vx2, vy2 = map(int, v["bbox"])
-                    track_id = str(v.get("track_id", "unknown"))
-                    
-                    # 1. Deep Detection: Always find plate inside vehicle crop to handle motion/perspective
-                    # We add a generous buffer to the car crop for safety
-                    pad = 50
-                    car_crop = frame[max(0, vy1-pad):min(h, vy2+pad), max(0, vx1-pad):min(w, vx2+pad)]
-                    
-                    if car_crop.size > 0:
-                        # Detect plates within the vehicle area
-                        local_plates = parse_boxes(self.detector.detect_plates(car_crop))
-                        
-                        if local_plates:
-                            # Use the highest confidence plate in the vehicle area
-                            lp = sorted(local_plates, key=lambda x: x["conf"], reverse=True)[0]
-                            l_px1, l_py1, l_px2, l_py2 = lp["bbox"]
-                            
-                            # Offset local plate coordinates back to global frame
-                            g_px1 = l_px1 + vx1 - pad
-                            g_py1 = l_py1 + vy1 - pad
-                            g_px2 = l_px2 + vx1 - pad
-                            g_py2 = l_py2 + vy1 - pad
-                            
-                            # --- STRICT PLATE ROI CHECK ---
-                            # Ensure the PLATE itself is inside the zone, not just the car
-                            roi_pts = np.array([[int(px * w), int(py * h)] for px, py in settings["roi_zone"]], np.int32)
-                            plate_cx, plate_cy = (g_px1 + g_px2) / 2, (g_py1 + g_py2) / 2
-                            if cv2.pointPolygonTest(roi_pts, (plate_cx, plate_cy), False) < 0:
-                                # Plate is outside the zone, show as placeholder car instead
-                                current_plates.append({
-                                    "bbox": [vx1, vy1, vx2, vy2],
-                                    "conf": 0,
-                                    "assigned_car_id": v["track_id"],
-                                    "is_placeholder": True
-                                })
-                                continue
-
-                            lp["bbox"] = [g_px1, g_py1, g_px2, g_py2]
-                            lp["assigned_car_id"] = v["track_id"]
-                            current_plates.append(lp)
-                        else:
-                            # Show vehicle tracking (placeholder) even if plate not yet found/detected
-                            current_plates.append({
-                                "bbox": [vx1, vy1, vx2, vy2],
-                                "conf": 0,
-                                "assigned_car_id": v["track_id"],
-                                "is_placeholder": True
-                            })
-                            
-                            # Active Learning: If we track a car for > 30 frames without a plate, log it for review
-                            if v.get("track_id") and not self.seen_plates.get(track_id):
-                                self.missing_plate_counts[track_id] = self.missing_plate_counts.get(track_id, 0) + 1
-                                if self.missing_plate_counts[track_id] == 30:  # Log once per track
-                                    crop_path = f"detections_crops/miss_{track_id}_{int(time.time())}.jpg"
-                                    cv2.imwrite(crop_path, car_crop)
-                                    asyncio.run_coroutine_threadsafe(
-                                        log_review_sample(crop_path, "MISSING_PLATE", 0.0, 0.0, track_id, camera_id=camera_id),
-                                        self.loop
-                                    )
-
+                # Let GateEventManager process the frame
+                self.gate_managers[camera_id].process_frame(frame, settings)
+                
+                # Keep parent's display update for the stream
                 with self.lock:
-                    self.all_plates[camera_id] = current_plates
-                
-                # 3. Best Frame Selection & OCR Queue
-                for p in current_plates:
-                    # Skip placeholder detections (vehicle tracked but no plate bbox yet)
-                    if p.get("is_placeholder", False):
-                        continue
-
-                    car_id = str(p.get("assigned_car_id", "unknown"))
-                    if car_id in self.stabilized_ids.get(camera_id, set()):
-                        continue
+                    self.display_frames[camera_id] = frame
+                    self.last_cam_update[camera_id] = time.time()
+                    self.frame_buffer.append(frame.copy())
                     
-                    px1, py1, px2, py2 = map(int, p["bbox"])
-                    px1, py1, px2, py2 = self.detector.expand_bbox(px1, py1, px2, py2, w, h)
-                    plate_crop = frame[py1:py2, px1:px2]
-                    
-                    if plate_crop.size > 0:
-                        # 3.1 Fast-Fire: For the first 10 frames, fire OCR aggressively for an instant hit
-                        if camera_id not in self.seen_ids: self.seen_ids[camera_id] = set()
-                        if car_id not in self.seen_ids[camera_id]:
-                            self.seen_ids[camera_id].add(car_id)
-                            self.frame_counts[car_id] = 0
-                        
-                        self.frame_counts[car_id] = self.frame_counts.get(car_id, 0) + 1
-                        
-                        score = get_sharpness_score(plate_crop)
-                        if camera_id not in self.best_plate_scores: self.best_plate_scores[camera_id] = {}
-                        if camera_id not in self.best_plate_crops: self.best_plate_crops[camera_id] = {}
-                        if camera_id not in self.last_ocr_time: self.last_ocr_time[camera_id] = {}
-                        
-                        is_new_best = score > self.best_plate_scores[camera_id].get(car_id, 0)
-                        
-                        # 3.2 Fire if it's the first 10 frames OR if this is a sharper crop than before
-                        # Rate-limit: skip if we processed an OCR for this car within the last 500ms.
-                        # This prevents parked vehicles from flooding the OCR queue.
-                        OCR_COOLDOWN = 0.5  # seconds
-                        now = time.time()
-                        last_ocr = self.last_ocr_time[camera_id].get(car_id, 0)
-                        within_fast_fire = self.frame_counts[car_id] <= 10
-                        cooldown_ok = (now - last_ocr) >= OCR_COOLDOWN
-
-                        if (within_fast_fire or is_new_best) and (within_fast_fire or cooldown_ok):
-                            if is_new_best:
-                                self.best_plate_scores[camera_id][car_id] = score
-                                self.best_plate_crops[camera_id][car_id] = plate_crop.copy()
-                            
-                            if not self.ocr_queue.full():
-                                self.ocr_queue.put((car_id, camera_id, plate_crop.copy()))
-                                self.last_ocr_time[camera_id][car_id] = now
-
             except queue.Empty:
                 continue
             except Exception as e:
-                logger.error(f"Detection worker error: {e}")
+                logger.error(f"Detection worker error: {e}", exc_info=True)
 
     def ocr_worker(self):
         """Asynchronous OCR and Database worker.
@@ -471,7 +446,7 @@ class ANPRSystem:
         while self.running:
             read_text, conf = None, 0.0  # Always reset per iteration to avoid stale values
             try:
-                car_id, camera_id, plate_crop = self.ocr_queue.get(timeout=1.0)
+                car_id, camera_id, plate_crop, vehicle_type = self.ocr_queue.get(timeout=1.0)
                 
                 # Skip tracks already fully resolved
                 if car_id in self.stabilized_ids.get(camera_id, set()):
@@ -479,6 +454,24 @@ class ANPRSystem:
 
                 read_text, conf, _ = read_plate(plate_crop, debug=self.debug)
                 if not read_text:
+                    with self.lock:
+                        self.failed_ocr_attempts[car_id] = self.failed_ocr_attempts.get(car_id, 0) + 1
+                        failed_count = self.failed_ocr_attempts[car_id]
+                        history_count = len(self.ocr_history.get(camera_id, {}).get(car_id, []))
+                    
+                    if failed_count + history_count >= 5:
+                        with self.lock:
+                            if camera_id not in self.stabilized_ids: self.stabilized_ids[camera_id] = set()
+                            if camera_id not in self.seen_plates: self.seen_plates[camera_id] = {}
+                            if camera_id not in self.seen_crops: self.seen_crops[camera_id] = {}
+                            if camera_id not in self.seen_owners: self.seen_owners[camera_id] = {}
+                            
+                            if car_id not in self.stabilized_ids[camera_id]:
+                                self.stabilized_ids[camera_id].add(car_id)
+                                self.seen_plates[camera_id][car_id] = "UNREADABLE"
+                                self.seen_crops[camera_id][car_id] = plate_crop
+                                self.seen_owners[camera_id][car_id] = "Unknown"
+                        logger.info(f"Stabilized car_id {car_id} as UNREADABLE after {failed_count + history_count} failed/empty OCR attempts.")
                     continue
 
                 fire_event = False
@@ -495,19 +488,34 @@ class ANPRSystem:
                 # Work on the snapshot outside the lock to minimize contention
                 stabilized_text = self.cluster_reads(history)
                 if not stabilized_text:
+                    with self.lock:
+                        failed_count = self.failed_ocr_attempts.get(car_id, 0)
+                    if failed_count + len(history) >= 5:
+                        with self.lock:
+                            if camera_id not in self.stabilized_ids: self.stabilized_ids[camera_id] = set()
+                            if camera_id not in self.seen_plates: self.seen_plates[camera_id] = {}
+                            if camera_id not in self.seen_crops: self.seen_crops[camera_id] = {}
+                            if camera_id not in self.seen_owners: self.seen_owners[camera_id] = {}
+                            
+                            if car_id not in self.stabilized_ids[camera_id]:
+                                self.stabilized_ids[camera_id].add(car_id)
+                                self.seen_plates[camera_id][car_id] = "UNREADABLE"
+                                self.seen_crops[camera_id][car_id] = plate_crop
+                                self.seen_owners[camera_id][car_id] = "Unknown"
+                        logger.info(f"Stabilized car_id {car_id} as UNREADABLE after {failed_count + len(history)} attempts (failed to cluster).")
                     continue
 
                 # Count fuzzy matches to stabilized candidate
                 match_count = len([r for r, _ in history if fuzz.ratio(r, stabilized_text) >= 80])
 
-                # Threshold 1: 3 consistent fuzzy matches OR a single ultra-high-confidence hit
-                high_conf_hit = conf >= 0.90
-                # Threshold 2: 2 exact string matches OR ultra-high conf (fast-lock)
+                # Threshold 1: 2 consistent fuzzy matches OR a single high-confidence hit
+                high_conf_hit = conf >= 0.85
+                # Threshold 2: 2 exact string matches OR high conf (fast-lock)
                 counter = Counter(r for r, _ in history)
                 top_count = counter.most_common(1)[0][1] if counter else 0
-                fast_lock = top_count >= 2 or conf >= 0.92
+                fast_lock = top_count >= 2 or match_count >= 2 or conf >= 0.87
 
-                should_stabilize = match_count >= 3 or high_conf_hit or fast_lock
+                should_stabilize = match_count >= 2 or high_conf_hit or fast_lock
 
                 if should_stabilize:
                     with self.lock:
@@ -522,11 +530,27 @@ class ANPRSystem:
                             self.seen_crops[camera_id][car_id] = plate_crop
                             stable_plate = stabilized_text
                             fire_event = True
+                else:
+                    with self.lock:
+                        failed_count = self.failed_ocr_attempts.get(car_id, 0)
+                    if failed_count + len(history) >= 5:
+                        with self.lock:
+                            if camera_id not in self.stabilized_ids: self.stabilized_ids[camera_id] = set()
+                            if camera_id not in self.seen_plates: self.seen_plates[camera_id] = {}
+                            if camera_id not in self.seen_crops: self.seen_crops[camera_id] = {}
+                            if camera_id not in self.seen_owners: self.seen_owners[camera_id] = {}
+                            
+                            if car_id not in self.stabilized_ids[camera_id]:
+                                self.stabilized_ids[camera_id].add(car_id)
+                                self.seen_plates[camera_id][car_id] = "UNREADABLE"
+                                self.seen_crops[camera_id][car_id] = plate_crop
+                                self.seen_owners[camera_id][car_id] = "Unknown"
+                        logger.info(f"Stabilized car_id {car_id} as UNREADABLE after {failed_count + len(history)} inconsistent/un-stabilized OCR attempts.")
 
                 # Fire the DB event exactly once, OUTSIDE any lock
                 if fire_event and stable_plate:
                     asyncio.run_coroutine_threadsafe(
-                        self.handle_stabilized_plate(car_id, stable_plate, conf, plate_crop, camera_id),
+                        self.handle_stabilized_plate(car_id, stable_plate, conf, plate_crop, camera_id, vehicle_type),
                         self.loop
                     )
 
@@ -535,11 +559,12 @@ class ANPRSystem:
             except Exception as e:
                 logger.error(f"OCR worker error: {e}", exc_info=True)
 
-    async def handle_stabilized_plate(self, car_id, plate_text, conf, plate_crop, camera_id="Unknown"):
+    async def handle_stabilized_plate(self, car_id, plate_text, conf, plate_crop, camera_id="Unknown", vehicle_type="Car"):
         """Log to DB, update owner cache, and trigger active learning / recording."""
         # Deduplication Check: suppress re-logging the same plate seen in the last 30s
         recent_events = await get_recent_events(30)
-        if any(fuzz.ratio(plate_text, lp) > 85 for lp, _ in recent_events):
+        cam_recent = [(lp, ts) for lp, ts in recent_events]
+        if any(fuzz.ratio(plate_text, lp) >= 75 for lp, _ in cam_recent):
             logger.debug(f"Suppressing duplicate: {plate_text}")
             return
 
@@ -554,7 +579,7 @@ class ANPRSystem:
         os.makedirs("detections_crops", exist_ok=True)
         crop_path = f"detections_crops/{plate_text}_{int(time.time())}.jpg"
         cv2.imwrite(crop_path, plate_crop)
-        await log_detection_event(plate_text, conf, crop_path, camera_id=camera_id)
+        await log_detection_event(plate_text, conf, crop_path, camera_id=camera_id, vehicle_type=vehicle_type)
         
         # Active Learning: Queue borderline samples for human review
         with self.lock:
@@ -579,7 +604,7 @@ class ANPRSystem:
         with self.lock:
             frame_snapshot = list(self.frame_buffer)
         if frame_snapshot:
-            video_name = f"{plate_text}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.avi"
+            video_name = f"{plate_text}_{now_pkt().strftime('%Y%m%d_%H%M%S')}.avi"
             self.recorder.save_clip(video_name, frame_snapshot)
 
         if info and info['is_blacklisted']:
@@ -591,7 +616,8 @@ class ANPRSystem:
         settings = config.load_settings(camera_id)
         if settings.get("detection_enabled", True):
             try:
-                self.input_queue.put_nowait((frame, camera_id))
+                # Put a copy of the frame to prevent raw buffer changes across threads
+                self.input_queue.put_nowait((frame.copy(), camera_id))
             except queue.Full:
                 pass
 
@@ -599,109 +625,106 @@ class ANPRSystem:
             self.display_frames[camera_id] = frame
             self.last_cam_update[camera_id] = time.time()
             # Maintain a rolling pre-trigger buffer for video clip saving
+            # deque(maxlen=...) evicts oldest entry automatically — O(1)
             self.frame_buffer.append(frame.copy())
-            if len(self.frame_buffer) > self.buffer_max:
-                self.frame_buffer.pop(0)
 
-    async def manual_capture(self, camera_id):
-        """Perform a high-resolution capture and OCR on the mainstream feed."""
-        main_cam = self.mainstream_cams.get(camera_id)
-        if main_cam and main_cam.frame is not None:
-            # Take a safe copy — the frame attribute is updated by a background thread
-            frame = main_cam.frame.copy()
-        else:
-            # Fallback to most recent display frame
-            with self.lock:
-                raw = self.display_frames.get(camera_id)
-            frame = raw.copy() if raw is not None else None
 
-        if frame is None:
-            return {"status": "error", "message": "No frame available"}
-        
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        filename = f"{camera_id}_{timestamp}.jpg"
-        filepath = os.path.join("dataset", "images", filename)
-        cv2.imwrite(filepath, frame)
-        
-        # Schedule high-res OCR on the captured frame without blocking the API response
-        asyncio.run_coroutine_threadsafe(
-            self.process_manual_frame(frame, camera_id, filepath, timestamp),
-            self.loop
-        )
-        return {"status": "ok", "filename": filename}
-
-    async def process_manual_frame(self, frame, camera_id, filepath, timestamp):
-        """Dedicated high-resolution processing pipeline for captured frames."""
-        # 1. Detect Car
-        vehicles = self.detector.track_vehicles(frame, imgsz=640) # Higher res for detection
-        if not vehicles:
-            # If no car found, still log the full frame to review queue
-            await log_review_sample(filepath, "NO_VEHICLE", 0.0, 0.0, "MANUAL", camera_id=camera_id)
-            return
-            
-        # 2. Pick the most central vehicle
-        v = vehicles[0] # For now, take the first/best one
-        vx1, vy1, vx2, vy2 = map(int, v["bbox"])
-        
-        # 3. Detect Plate inside high-res car crop
-        pad = 80 # Extra padding for high-res
-        h, w = frame.shape[:2]
-        car_crop = frame[max(0, vy1-pad):min(h, vy2+pad), max(0, vx1-pad):min(w, vx2+pad)]
-        
-        plates = parse_boxes(self.detector.detect_plates(car_crop))
-        if not plates:
-            await log_review_sample(filepath, "NO_PLATE", 0.0, 0.0, "MANUAL", camera_id=camera_id)
-            return
-            
-        # 4. OCR on pre-processed crop
-        lp = sorted(plates, key=lambda x: x["conf"], reverse=True)[0]
-        lpx1, lpy1, lpx2, lpy2 = map(int, lp["bbox"])
-        plate_crop = car_crop[lpy1:lpy2, lpx1:lpx2]
-        
-        text, conf, _ = read_plate(plate_crop)
-        
-        # 5. Log to Review Queue
-        await log_review_sample(filepath, text, conf, 0.0, "MANUAL", camera_id=camera_id)
 
 async def gen_frames(camera_id):
-    """Zero-latency MJPEG stream generator for a specific camera.
-    
-    Uses a pre-rendered frame from StreamRenderer to keep this generator
-    as lightweight as possible — no AI work happens here.
+    """Adaptive MJPEG stream generator for a specific camera.
+
+    Industry-standard improvements over a naive fixed-sleep generator:
+      - Frame deduplication  : only yields when the renderer has produced a NEW frame
+                               (detected via a clean frame sequence counter).
+                               This prevents the browser from re-rendering the same JPEG
+                               when the AI pipeline is slower than the target FPS.
+      - Adaptive sleep       : accounts for the real time spent in each loop iteration so
+                               that frame delivery stays consistently close to TARGET_FPS
+                               regardless of transient load spikes or slow awaits.
     """
-    yield_count = 0
-    yield_start = time.time()
+    _TARGET_FPS   = 25
+    _FRAME_INTERVAL = 1.0 / _TARGET_FPS   # 40 ms ideal cadence
+    _MIN_SLEEP    = 0.004                  # never busy-spin faster than 250 Hz
+
+    yield_count  = 0
+    yield_start  = time.monotonic()
+    last_frame_id = -1                    # dedup tracker
+    last_yield_t = time.monotonic()
+
     logger.info(f"New stream client connected: {camera_id}")
-    
+
+    # Register active streaming client
+    if stream_renderer:
+        with stream_renderer.lock:
+            stream_renderer.active_clients[camera_id] = (
+                stream_renderer.active_clients.get(camera_id, 0) + 1
+            )
+            logger.info(
+                f"Active clients for {camera_id}: "
+                f"{stream_renderer.active_clients[camera_id]}"
+            )
+
     try:
         while True:
+            loop_start = time.monotonic()
+
             if stream_renderer is None:
                 await asyncio.sleep(0.1)
                 continue
-                
-            buffer = stream_renderer.get_latest_frame(camera_id)
+
+            buffer, frame_id = stream_renderer.get_latest_frame(camera_id)
             if buffer:
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + 
-                       buffer + b'\r\n')
-                
-                yield_count += 1
-                if yield_count % 100 == 0:
-                    elapsed = time.time() - yield_start
-                    if elapsed > 0:
-                        logger.debug(f"Stream {camera_id}: {100/elapsed:.1f} FPS delivered to client")
-                    yield_start = time.time()
-            
-            # Target ~25fps delivery
-            await asyncio.sleep(0.04)
-            
+                # ── Frame deduplication ───────────────────────────────────
+                # Compare frame_id sequence counter rather than hashing.
+                if frame_id != last_frame_id:
+                    yield (
+                        b'--frame\r\n'
+                        b'Content-Type: image/jpeg\r\n\r\n'
+                        + buffer
+                        + b'\r\n'
+                    )
+                    last_frame_id = frame_id
+                    last_yield_t = time.monotonic()
+
+                    yield_count += 1
+                    if yield_count % 100 == 0:
+                        elapsed = time.monotonic() - yield_start
+                        if elapsed > 0:
+                            logger.debug(
+                                f"Stream {camera_id}: "
+                                f"{100 / elapsed:.1f} FPS delivered to client"
+                            )
+                        yield_start = time.monotonic()
+
+            # ── Adaptive sleep ────────────────────────────────────────────
+            # Compute how much of the 40ms budget we already consumed and
+            # sleep only the remainder.  This keeps delivery cadence stable
+            # even when the buffer fetch or yield itself takes variable time.
+            elapsed_this_iter = time.monotonic() - loop_start
+            sleep_time = max(_MIN_SLEEP, _FRAME_INTERVAL - elapsed_this_iter)
+            await asyncio.sleep(sleep_time)
+
     except asyncio.CancelledError:
-        # Client disconnected — this is normal, exit cleanly without logging an error
+        # Client disconnected — this is normal, exit cleanly.
         pass
     except Exception as e:
-        logger.error(f"Unexpected error in gen_frames for {camera_id}: {e}", exc_info=True)
+        logger.error(
+            f"Unexpected error in gen_frames for {camera_id}: {e}",
+            exc_info=True,
+        )
     finally:
         logger.info(f"Stream client disconnected: {camera_id}")
+        if stream_renderer:
+            with stream_renderer.lock:
+                stream_renderer.active_clients[camera_id] = max(
+                    0,
+                    stream_renderer.active_clients.get(camera_id, 0) - 1,
+                )
+                logger.info(
+                    f"Active clients for {camera_id} remaining: "
+                    f"{stream_renderer.active_clients[camera_id]}"
+                )
+
 
 
 @app.on_event("startup")
@@ -720,6 +743,10 @@ async def startup_event():
     # Initialize Stream Renderer (Instant)
     stream_renderer = StreamRenderer(fps=25)
     stream_renderer.start()
+    
+    # Initialize Training Manager
+    global training_manager
+    training_manager = TrainingManager()
     
     # Initialize Camera Workers
     for cam_id, rtsp_url in config.CAMERAS.items():
@@ -928,8 +955,9 @@ async def index():
                 ANPR SURVEILLANCE CENTER
             </div>
             <div class="toolbar">
-                <a href="/test" class="btn">🧪 Test Model</a>
                 <a href="/review" class="btn">📋 Review Queue</a>
+                <a href="/management" class="btn">👤 Management</a>
+                <a href="/train" class="btn">🧠 AI Lab</a>
                 <select id="cam-selector" class="btn">
                     <!-- Populated by JS -->
                 </select>
@@ -950,9 +978,29 @@ async def index():
                     </div>
                     <img id="main-stream" class="stream-img" src="/stream/Camera_1">
                     <div id="flash-overlay" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #fff; opacity: 0; pointer-events: none; transition: opacity 0.1s; z-index: 100;"></div>
+                    <!-- Stream health: reconnecting overlay (hidden by default) -->
+                    <div id="reconnect-overlay" style="
+                        display: none;
+                        position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+                        background: rgba(11, 15, 26, 0.85);
+                        backdrop-filter: blur(6px);
+                        z-index: 200;
+                        flex-direction: column;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 1rem;
+                        color: #f3f4f6;
+                        font-family: 'Outfit', sans-serif;
+                    ">
+                        <div style="width: 48px; height: 48px; border: 3px solid rgba(59,130,246,0.3); border-top-color: #3b82f6; border-radius: 50%; animation: spin 0.9s linear infinite;"></div>
+                        <div style="font-size: 1rem; font-weight: 500; color: #9ca3af;">Reconnecting to stream&hellip;</div>
+                        <div id="reconnect-cam-label" style="font-size: 0.75rem; color: #4b5563;"></div>
+                    </div>
+                    <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
                     <canvas id="roi-canvas"></canvas>
-                    <button id="manual-capture-btn" class="btn btn-primary" style="position: absolute; bottom: 2rem; left: 50%; transform: translateX(-50%); padding: 1rem 2rem; border-radius: 3rem; font-size: 1rem; box-shadow: 0 10px 25px rgba(59, 130, 246, 0.5); display: none;">📷 CAPTURE</button>
+
                 </div>
+
             </div>
 
             <div class="sidebar">
@@ -977,6 +1025,28 @@ async def index():
             let isConfiguring = false;
             let points = [];
 
+            function formatDetectionTime(ts) {
+                const date = new Date(ts);
+                const now = new Date();
+                
+                const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+                const yesterday = new Date(today);
+                yesterday.setDate(yesterday.getDate() - 1);
+                
+                const compareDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+                
+                const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                
+                if (compareDate.getTime() === today.getTime()) {
+                    return timeStr;
+                } else if (compareDate.getTime() === yesterday.getTime()) {
+                    return `Yesterday, ${timeStr}`;
+                } else {
+                    const dateStr = date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+                    return `${dateStr}, ${timeStr}`;
+                }
+            }
+
             // Initialize Camera Selector
             Object.keys(cameras).forEach(cid => {
                 const opt = document.createElement('option');
@@ -992,9 +1062,6 @@ async def index():
                 updateToggleBtn();
             };
 
-            const captureBtn = document.getElementById('manual-capture-btn');
-            const flash = document.getElementById('flash-overlay');
-
             async function updateToggleBtn() {
                 const resp = await fetch(`/api/config/status?camera_id=${activeCam}`);
                 const data = await resp.json();
@@ -1006,35 +1073,12 @@ async def index():
                     btn.innerText = "▶️ Resume AI";
                     btn.classList.add('btn-primary');
                 }
-                
-                // Show capture only for Camera 2
-                captureBtn.style.display = (activeCam === 'Camera_2') ? 'flex' : 'none';
             }
 
-            async function triggerCapture() {
-                flash.style.opacity = '1';
-                setTimeout(() => flash.style.opacity = '0', 100);
-                
-                const resp = await fetch(`/api/capture?camera_id=${activeCam}`, {method: 'POST'});
-                const data = await resp.json();
-                console.log("Capture triggered:", data);
-            }
-
-            captureBtn.onclick = triggerCapture;
-            
             document.getElementById('toggle-detection').onclick = async () => {
                 await fetch(`/api/config/toggle?camera_id=${activeCam}`, {method: 'POST'});
                 updateToggleBtn();
             };
-
-            window.addEventListener('keydown', (e) => {
-                if ((e.code === 'Space' || e.key.toLowerCase() === 'c') && activeCam === 'Camera_2') {
-                    if (document.activeElement.tagName !== 'INPUT') {
-                        e.preventDefault();
-                        triggerCapture();
-                    }
-                }
-            });
 
             updateToggleBtn();
 
@@ -1128,9 +1172,13 @@ async def index():
                                 <img src="/api/image?path=${d.crop_path}" class="detection-thumb" onerror="this.src='https://via.placeholder.com/80x40?text=Plate'">
                                 <div class="detection-info">
                                     <div class="detection-plate">${d.plate_text}</div>
-                                    <div class="detection-time">${new Date(d.timestamp).toLocaleTimeString()}</div>
+                                    <div class="detection-owner" style="font-size: 0.8rem; color: var(--text-muted);">${d.vehicle_type || 'Car'} &bull; ${d.owner_name || 'Unknown Owner'}</div>
+                                    <div class="detection-time">${formatDetectionTime(d.timestamp)}</div>
                                 </div>
-                                <div style="font-size: 0.7rem; color: #10b981">${(d.confidence*100).toFixed(0)}%</div>
+                                <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 4px;">
+                                    <div style="font-size: 0.7rem; color: #10b981">${(d.confidence*100).toFixed(0)}%</div>
+                                    ${d.is_blacklisted ? '<div style="font-size: 0.6rem; background: #ef4444; color: white; padding: 2px 4px; border-radius: 4px;">BLACKLIST</div>' : ''}
+                                </div>
                             `;
                             detectionList.prepend(card);
                             
@@ -1147,6 +1195,47 @@ async def index():
             updateDetections();
             window.onresize = syncCanvas;
             setTimeout(syncCanvas, 1000);
+
+            // ── Stream Health Watchdog ───────────────────────────────────────
+            // Industry standard: auto-reconnect on connection failure.
+            // Shows reconnect overlay and retries connection on image error.
+            let isReconnecting = false;
+            const reconnectOverlay = document.getElementById('reconnect-overlay');
+            const reconnectCamLabel = document.getElementById('reconnect-cam-label');
+            let reconnectTimer = null;
+
+            function attemptReconnect() {
+                if (!isReconnecting) {
+                    isReconnecting = true;
+                    reconnectCamLabel.textContent = activeCam;
+                    reconnectOverlay.style.display = 'flex';
+                }
+                
+                // Retry connection with cache buster
+                const cacheBuster = '?t=' + Date.now();
+                mainStream.src = `/stream/${activeCam}` + cacheBuster;
+                
+                // Schedule next retry if this one fails
+                if (reconnectTimer) clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(attemptReconnect, 5000);
+            }
+
+            mainStream.onload = () => {
+                if (isReconnecting) {
+                    // Stream recovered — hide overlay and clear retry timer
+                    isReconnecting = false;
+                    reconnectOverlay.style.display = 'none';
+                    if (reconnectTimer) {
+                        clearTimeout(reconnectTimer);
+                        reconnectTimer = null;
+                    }
+                }
+            };
+
+            mainStream.onerror = () => {
+                // Connection failed or lost — trigger reconnect sequence
+                attemptReconnect();
+            };
         </script>
     </body>
     </html>
@@ -1155,10 +1244,7 @@ async def index():
     content = content.replace("{{ cameras_json }}", json.dumps(config.CAMERAS))
     return HTMLResponse(content=content)
 
-@app.post("/api/capture")
-async def trigger_capture(camera_id: str = "Camera_2"):
-    """API endpoint to trigger a high-resolution mainstream capture."""
-    return await ai_processor.manual_capture(camera_id)
+
 
 @app.post("/api/review/confirm")
 async def confirm_review(data: dict):
@@ -1209,7 +1295,7 @@ async def confirm_review(data: dict):
         with open(csv_file, "a") as f:
             if not file_exists:
                 f.write("filename,plate_text,camera_id,timestamp,corrected\n")
-            timestamp = datetime.datetime.now().isoformat()
+            timestamp = now_pkt().isoformat()
             f.write(f"{base_name},{plate_text},{camera_id},{timestamp},True\n")
     else:
         return {"status": "error", "message": f"Image not found: {image_path}"}
@@ -1464,6 +1550,9 @@ async def review_dashboard():
                             <div class="prediction-box">
                                 AI PREDICTION
                                 <div class="prediction-val">${s.prediction}</div>
+                                <div style="margin-top: 0.5rem; font-size: 0.85rem; color: var(--text-muted);">
+                                    Owner: <span style="color: var(--text);">${s.owner_name || 'Unknown'}</span>
+                                </div>
                             </div>
                         </div>
                         <div class="controls">
@@ -1500,17 +1589,37 @@ async def review_dashboard():
     """
     return HTMLResponse(content=content)
 
+import pathlib
+_IMAGE_SAFE_ROOT = pathlib.Path("detections_crops").resolve()
+_DATASET_SAFE_ROOT = pathlib.Path("dataset").resolve()
+
 @app.get("/api/image")
 async def get_image(path: str):
+    """Serve a stored image file — restricted to safe directories (BUG-04 path-traversal fix)."""
+    from fastapi import HTTPException
     from fastapi.responses import FileResponse
-    return FileResponse(path)
+    # Allow only filenames, strip any directory traversal
+    safe_name = pathlib.Path(path).name
+    for safe_root in (_IMAGE_SAFE_ROOT, _DATASET_SAFE_ROOT):
+        candidate = (safe_root / safe_name).resolve()
+        if candidate.exists() and str(candidate).startswith(str(safe_root)):
+            return FileResponse(candidate)
+    raise HTTPException(status_code=404, detail="Image not found")
 
 @app.get("/api/review/queue")
 async def get_review_queue():
     import aiosqlite
-    async with aiosqlite.connect(os.getenv("DB_PATH")) as db:
+    from database import DB_PATH as _DB  # BUG-05: use constant, not getenv (can be None)
+    async with aiosqlite.connect(_DB) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM review_queue WHERE reviewed = 0 ORDER BY timestamp DESC") as cursor:
+        async with db.execute('''
+            SELECT r.*, o.name as owner_name
+            FROM review_queue r
+            LEFT JOIN vehicles v ON r.prediction = v.plate_number
+            LEFT JOIN owners o ON v.owner_id = o.id
+            WHERE r.reviewed = 0 
+            ORDER BY r.timestamp DESC
+        ''') as cursor:
             return [dict(row) for row in await cursor.fetchall()]
 
 @app.post("/api/review/approve/{id}")
@@ -1524,7 +1633,8 @@ async def approve_sample(id: int, text: str, image_path: str, camera_id: str = "
     corrected = text.upper().strip()
 
     import aiosqlite
-    async with aiosqlite.connect(os.getenv("DB_PATH")) as db:
+    from database import DB_PATH as _DB  # BUG-05 fix
+    async with aiosqlite.connect(_DB) as db:
         await db.execute(
             "UPDATE review_queue SET corrected_text = ?, reviewed = 1, approved = 1 WHERE id = ?",
             (corrected, id)
@@ -1559,7 +1669,8 @@ async def approve_sample(id: int, text: str, image_path: str, camera_id: str = "
 @app.post("/api/review/reject/{id}")
 async def reject_sample(id: int):
     import aiosqlite
-    async with aiosqlite.connect(os.getenv("DB_PATH")) as db:
+    from database import DB_PATH as _DB  # BUG-05 fix
+    async with aiosqlite.connect(_DB) as db:
         await db.execute("UPDATE review_queue SET reviewed = 1, approved = 0 WHERE id = ?", (id,))
         await db.commit()
     return {"status": "ok"}
@@ -1726,16 +1837,333 @@ async def health_check():
         "status": "healthy",
         "ai_active": ai_processor is not None,
         "renderer_fps": renderer_status,
-        "uptime": str(datetime.datetime.now())
+        "uptime": str(now_pkt())
     }
 
 @app.get("/detections")
 async def get_detections():
     import aiosqlite
-    async with aiosqlite.connect(os.getenv("DB_PATH")) as db:
+    from database import DB_PATH as _DB
+    async with aiosqlite.connect(_DB) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM detections ORDER BY timestamp DESC LIMIT 50") as cursor:
+        async with db.execute('''
+            SELECT d.id, d.vehicle_id, d.plate_text, d.confidence, d.crop_path, d.camera_id, d.vehicle_type,
+                   strftime('%Y-%m-%dT%H:%M:%SZ', d.timestamp) as timestamp,
+                   o.name as owner_name, v.is_blacklisted
+            FROM detections d
+            LEFT JOIN vehicles v ON d.plate_text = v.plate_number
+            LEFT JOIN owners o ON v.owner_id = o.id
+            ORDER BY d.timestamp DESC LIMIT 50
+        ''') as cursor:
             return [dict(row) for row in await cursor.fetchall()]
+
+@app.get("/management")
+async def management_page():
+    """Vehicle and Owner Management UI."""
+    content = """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>ANPR | Management</title>
+        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&display=swap" rel="stylesheet">
+        <style>
+            :root {
+                --primary: #3b82f6;
+                --bg: #0f172a;
+                --card-bg: #1e293b;
+                --text: #f8fafc;
+                --text-muted: #94a3b8;
+                --danger: #ef4444;
+                --success: #10b981;
+            }
+            body { background: var(--bg); color: var(--text); font-family: 'Outfit', sans-serif; margin: 0; min-height: 100vh; }
+            .nav { background: rgba(30, 41, 59, 0.8); backdrop-filter: blur(12px); padding: 1rem 2rem; display: flex; justify-content: center; gap: 2rem; border-bottom: 1px solid rgba(255,255,255,0.05); position: sticky; top: 0; z-index: 100; }
+            .nav a { color: var(--text-muted); text-decoration: none; font-weight: 500; transition: 0.2s; font-size: 0.9rem; }
+            .nav a:hover, .nav a.active { color: var(--text); }
+            .nav a.active { color: var(--primary); border-bottom: 2px solid var(--primary); padding-bottom: 4px; }
+            .container { max-width: 1200px; margin: 3rem auto; padding: 0 1.5rem; display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; }
+            .card { background: var(--card-bg); border-radius: 1rem; padding: 1.5rem; border: 1px solid rgba(255,255,255,0.05); display: flex; flex-direction: column; }
+            .card h2 { margin-top: 0; display: flex; align-items: center; gap: 0.5rem; font-size: 1.25rem; }
+            .form-group { margin-bottom: 1rem; }
+            label { display: block; margin-bottom: 0.5rem; font-size: 0.9rem; color: var(--text-muted); }
+            input, select { width: 100%; background: #0f172a; border: 1px solid #334155; color: #fff; padding: 0.75rem; border-radius: 0.5rem; font-family: inherit; box-sizing: border-box; transition: 0.2s; }
+            input:focus { outline: none; border-color: var(--primary); }
+            .btn { background: var(--primary); color: white; border: none; padding: 0.75rem 1.5rem; border-radius: 0.5rem; cursor: pointer; font-weight: 600; width: 100%; margin-top: auto; transition: 0.2s; }
+            .btn:hover { opacity: 0.9; transform: translateY(-1px); }
+            .btn-danger { background: rgba(239, 68, 68, 0.1); color: var(--danger); border: 1px solid rgba(239, 68, 68, 0.2); width: auto; padding: 0.4rem 0.8rem; font-size: 0.8rem; margin: 0; }
+            .btn-danger:hover { background: var(--danger); color: white; }
+            .list-table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+            .list-table th { text-align: left; padding: 0.75rem; border-bottom: 1px solid rgba(255,255,255,0.1); color: var(--text-muted); font-weight: 400; font-size: 0.85rem; }
+            .list-table td { padding: 0.75rem; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: middle; }
+            .badge-danger { background: rgba(239, 68, 68, 0.1); color: var(--danger); padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.75rem; }
+        </style>
+    </head>
+    <body>
+        <div class="nav">
+            <a href="/">📡 Live Stream</a>
+            <a href="/review">📋 Review Queue</a>
+            <a href="/management" class="active">👤 Management</a>
+            <a href="/test">🧪 Test Lab</a>
+        </div>
+        <div class="container">
+            <div class="column">
+                <div class="card" style="margin-bottom: 2rem;">
+                    <h2>🚗 Vehicle & Owner Registry</h2>
+                    <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 1.5rem;">Register a plate and assign an owner in one step. If the owner is new, they will be created automatically.</p>
+                    
+                    <div class="form-group">
+                        <label>License Plate</label>
+                        <input type="text" id="plate-number" placeholder="e.g. ABC-1234" style="text-transform: uppercase; font-weight: 600; color: var(--success); font-size: 1.1rem;">
+                    </div>
+                    
+                    <div class="form-group">
+                        <label>Owner Full Name</label>
+                        <input type="text" id="owner-input" list="owner-suggestions" placeholder="Type or select name...">
+                        <datalist id="owner-suggestions"></datalist>
+                    </div>
+
+                    <div class="form-group">
+                        <label>Owner Contact (Optional)</label>
+                        <input type="text" id="owner-contact" placeholder="Phone, Email, etc.">
+                    </div>
+                    
+                    <div class="form-group" style="display: flex; align-items: center; gap: 0.75rem; margin-top: 1rem; background: rgba(255,255,255,0.03); padding: 0.75rem; border-radius: 0.5rem; border: 1px solid rgba(255,255,255,0.05);">
+                        <input type="checkbox" id="is-blacklisted" style="width: 1.2rem; height: 1.2rem; cursor: pointer;">
+                        <label style="margin: 0; cursor: pointer; color: var(--text); font-weight: 500;">High-Alert / Blacklist</label>
+                    </div>
+                    
+                    <button class="btn" onclick="registerEntry()" style="margin-top: 1.5rem;">Save Registration</button>
+                </div>
+
+                <div class="card">
+                    <h2>👥 Registered Owners</h2>
+                    <table class="list-table" id="owners-table">
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th>Contact</th>
+                                <th style="text-align: right;">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="column">
+                <div class="card" style="height: 100%; overflow-y: auto;">
+                    <h2>📋 Registered Vehicles</h2>
+                    <table class="list-table" id="vehicles-table">
+                        <thead>
+                            <tr>
+                                <th>Plate</th>
+                                <th>Owner</th>
+                                <th>Status</th>
+                                <th style="text-align: right;">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <!-- Data -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+        <script>
+            async function loadData() {
+                // Load Owners
+                const ownersResp = await fetch('/api/owners');
+                const owners = await ownersResp.json();
+                
+                const datalist = document.getElementById('owner-suggestions');
+                datalist.innerHTML = '';
+                
+                const ownersTable = document.getElementById('owners-table').getElementsByTagName('tbody')[0];
+                ownersTable.innerHTML = '';
+                
+                owners.forEach(o => {
+                    const opt = document.createElement('option');
+                    opt.value = o.name;
+                    datalist.appendChild(opt);
+                    
+                    const row = ownersTable.insertRow();
+                    row.innerHTML = `
+                        <td style="font-weight: 600;">${o.name}</td>
+                        <td style="color: var(--text-muted); font-size: 0.85rem;">${o.contact || '-'}</td>
+                        <td style="text-align: right;">
+                            <button class="btn btn-danger" onclick="deleteOwner(${o.id}, '${o.name}')">Delete</button>
+                        </td>
+                    `;
+                });
+
+                // Load Vehicles
+                const vehiclesResp = await fetch('/api/vehicles');
+                const vehicles = await vehiclesResp.json();
+                const table = document.getElementById('vehicles-table').getElementsByTagName('tbody')[0];
+                table.innerHTML = '';
+                vehicles.forEach(v => {
+                    const row = table.insertRow();
+                    row.innerHTML = `
+                        <td style="font-weight: 600; color: var(--success); font-family: monospace; font-size: 1.1rem;">${v.plate_number}</td>
+                        <td>${v.owner_name || '<span style="color: var(--danger)">Unknown</span>'}</td>
+                        <td>${v.is_blacklisted ? '<span class="badge-danger">BLACKLIST</span>' : '<span style="color: var(--text-muted)">Verified</span>'}</td>
+                        <td style="text-align: right;">
+                            <button class="btn btn-danger" onclick="deleteVehicle('${v.plate_number}')">Delete</button>
+                        </td>
+                    `;
+                });
+            }
+
+            async function deleteOwner(id, name) {
+                if(!confirm(`Delete owner "${name}"? All associated vehicles will be unassigned.`)) return;
+                const resp = await fetch(`/api/owners/${id}`, { method: 'DELETE' });
+                if(resp.ok) loadData();
+            }
+
+            async function registerEntry() {
+                const plate = document.getElementById('plate-number').value.toUpperCase().trim();
+                const ownerName = document.getElementById('owner-input').value.trim();
+                const contact = document.getElementById('owner-contact').value.trim();
+                const isBlacklisted = document.getElementById('is-blacklisted').checked;
+                
+                if(!plate) return alert("License plate is required");
+                
+                const resp = await fetch('/api/vehicles/register', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        plate_number: plate, 
+                        owner_name: ownerName, 
+                        contact: contact,
+                        is_blacklisted: isBlacklisted
+                    })
+                });
+                
+                if(resp.ok) {
+                    document.getElementById('plate-number').value = '';
+                    document.getElementById('owner-input').value = '';
+                    document.getElementById('owner-contact').value = '';
+                    document.getElementById('is-blacklisted').checked = false;
+                    loadData();
+                }
+            }
+
+            async function deleteVehicle(plate) {
+                if(!confirm(`Delete registration for plate "${plate}"?`)) return;
+                const resp = await fetch(`/api/vehicles/${plate}`, { method: 'DELETE' });
+                if(resp.ok) loadData();
+            }
+
+            loadData();
+        </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=content)
+
+@app.get("/api/owners")
+async def api_get_owners():
+    return await get_all_owners()
+
+@app.post("/api/owners")
+async def api_add_owner(data: dict):
+    owner_id = await add_owner(data['name'], data.get('contact'))
+    return {"status": "ok", "id": owner_id}
+
+@app.get("/api/vehicles")
+async def api_get_vehicles():
+    return await get_registered_vehicles()
+
+@app.post("/api/vehicles/register")
+async def api_register_vehicle(data: dict):
+    await register_vehicle(
+        data['plate_number'], 
+        data.get('owner_name'), 
+        data.get('contact'),
+        data.get('is_blacklisted', False)
+    )
+    return {"status": "ok"}
+
+@app.delete("/api/vehicles/{plate}")
+async def api_delete_vehicle(plate: str):
+    await delete_vehicle(plate)
+    return {"status": "ok"}
+
+@app.delete("/api/owners/{id}")
+async def api_delete_owner(id: int):
+    await delete_owner(id)
+    return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# POST /api/anpr/detect  — standard single-image ANPR endpoint
+# ---------------------------------------------------------------------------
+from pydantic import BaseModel as _BM
+
+class ANPRRequest(_BM):
+    image: str  # Base64-encoded image (JPEG or PNG)
+
+@app.post("/api/anpr/detect", summary="Detect license plate in a base64 image")
+async def anpr_detect(body: ANPRRequest):
+    """
+    Detect and read the license plate from a base64-encoded image.
+
+    Body:
+        { "image": "<base64 JPEG/PNG>" }
+
+    Response (success):
+        { "plate": "ABC-1234", "confidence": 0.91, "bbox": [x1,y1,x2,y2], "valid": true }
+
+    Response (no plate found):
+        { "plate": null, "confidence": 0.0, "bbox": null, "valid": false }
+    """
+    from fastapi import HTTPException
+    if ai_processor is None:
+        raise HTTPException(status_code=503, detail="AI processor not yet initialised")
+
+    # Decode base64 image
+    try:
+        img_bytes = base64.b64decode(body.image)
+        img_array = np.frombuffer(img_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 image data")
+
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Could not decode image — unsupported format")
+
+    # Detect plates
+    raw_plates = parse_boxes(ai_processor.detector.detect_plates(frame))
+    if not raw_plates:
+        return {"plate": None, "confidence": 0.0, "bbox": None, "valid": False}
+
+    # Use highest-confidence plate
+    best = sorted(raw_plates, key=lambda p: p["conf"], reverse=True)[0]
+    px1, py1, px2, py2 = map(int, best["bbox"])
+    plate_crop = frame[py1:py2, px1:px2]
+
+    if plate_crop.size == 0:
+        return {"plate": None, "confidence": 0.0, "bbox": None, "valid": False}
+
+    text, conf, _ = read_plate(plate_crop)
+
+    # Persist crop for audit trail
+    os.makedirs("detections_crops", exist_ok=True)
+    crop_filename = f"api_{int(time.time()*1000)}.jpg"
+    crop_path = os.path.join("detections_crops", crop_filename)
+    cv2.imwrite(crop_path, plate_crop)
+
+    if text:
+        await log_detection_event(text, float(conf), crop_path, camera_id="API")
+
+    return {
+        "plate": text,
+        "confidence": round(float(conf), 4) if text else 0.0,
+        "bbox": [px1, py1, px2, py2] if text else None,
+        "valid": text is not None,
+        "crop_url": f"/api/image?path={crop_filename}"
+    }
 
 @app.get("/test")
 async def test_lab_page():
@@ -2106,6 +2534,211 @@ async def test_lab_page():
     </html>
     """
     return HTMLResponse(content=content)
+
+@app.get("/train")
+async def training_lab_page():
+    """Active Learning & Fine-tuning Dashboard with real-time logs."""
+    content = """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>ANPR | AI Training Lab</title>
+        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&family=JetBrains+Mono&display=swap" rel="stylesheet">
+        <style>
+            :root {
+                --primary: #3b82f6;
+                --primary-dark: #2563eb;
+                --bg: #0f172a;
+                --card-bg: #1e293b;
+                --text: #f8fafc;
+                --text-muted: #94a3b8;
+                --success: #10b981;
+                --danger: #ef4444;
+                --warning: #f59e0b;
+            }
+            body { background: var(--bg); color: var(--text); font-family: 'Outfit', sans-serif; margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+            .nav { background: rgba(30, 41, 59, 0.8); backdrop-filter: blur(12px); padding: 1rem 2rem; display: flex; justify-content: center; gap: 2rem; border-bottom: 1px solid rgba(255,255,255,0.05); position: sticky; top: 0; z-index: 100; }
+            .nav a { color: var(--text-muted); text-decoration: none; font-weight: 500; transition: 0.2s; font-size: 0.9rem; }
+            .nav a:hover, .nav a.active { color: var(--text); }
+            .nav a.active { color: var(--primary); border-bottom: 2px solid var(--primary); padding-bottom: 4px; }
+            
+            .container { max-width: 1200px; margin: 2rem auto; padding: 0 1.5rem; display: grid; grid-template-columns: 350px 1fr; gap: 2rem; flex: 1; }
+            
+            .card { background: var(--card-bg); border-radius: 1rem; padding: 1.5rem; border: 1px solid rgba(255,255,255,0.05); box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1); }
+            .card h2 { margin-top: 0; font-size: 1.25rem; display: flex; align-items: center; gap: 0.5rem; }
+            
+            .stats-grid { display: grid; grid-template-columns: 1fr; gap: 1rem; margin: 1.5rem 0; }
+            .stat-box { background: rgba(15, 23, 42, 0.4); padding: 1rem; border-radius: 0.75rem; border: 1px solid rgba(255,255,255,0.05); text-align: center; }
+            .stat-val { font-size: 2rem; font-weight: 600; color: var(--primary); display: block; }
+            .stat-label { font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px; }
+            
+            .btn { background: var(--primary); color: white; border: none; padding: 0.75rem 1.5rem; border-radius: 0.5rem; cursor: pointer; font-weight: 600; width: 100%; transition: 0.2s; display: flex; align-items: center; justify-content: center; gap: 0.5rem; }
+            .btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3); }
+            .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+            .btn-danger { background: var(--danger); }
+            .btn-success { background: var(--success); }
+            
+            .console-card { display: flex; flex-direction: column; overflow: hidden; }
+            .console-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
+            .status-badge { padding: 0.25rem 0.75rem; border-radius: 2rem; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; }
+            .status-idle { background: rgba(148, 163, 184, 0.1); color: var(--text-muted); }
+            .status-training { background: rgba(59, 130, 246, 0.1); color: var(--primary); animation: pulse 2s infinite; }
+            .status-completed { background: rgba(16, 185, 129, 0.1); color: var(--success); }
+            .status-failed { background: rgba(239, 68, 68, 0.1); color: var(--danger); }
+            
+            @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.6; } 100% { opacity: 1; } }
+
+            #console { 
+                flex: 1; 
+                background: #020617; 
+                border-radius: 0.5rem; 
+                padding: 1rem; 
+                font-family: 'JetBrains Mono', monospace; 
+                font-size: 0.85rem; 
+                color: #cbd5e1; 
+                overflow-y: auto; 
+                white-space: pre-wrap; 
+                border: 1px solid rgba(255,255,255,0.1);
+                min-height: 400px;
+                max-height: 600px;
+            }
+            .log-line { margin-bottom: 0.25rem; border-left: 2px solid transparent; padding-left: 0.5rem; }
+            .log-info { border-color: var(--primary); }
+            .log-err { border-color: var(--danger); color: #fca5a5; }
+            .log-warn { border-color: var(--warning); color: #fcd34d; }
+        </style>
+    </head>
+    <body>
+        <div class="nav">
+            <a href="/">📡 Live Stream</a>
+            <a href="/review">📋 Review Queue</a>
+            <a href="/management">👤 Management</a>
+            <a href="/train" class="active">🧠 AI Lab</a>
+            <a href="/test">🧪 Test Lab</a>
+        </div>
+        
+        <div class="container">
+            <div class="sidebar">
+                <div class="card" style="margin-bottom: 1.5rem;">
+                    <h2>📈 Dataset Status</h2>
+                    <div class="stats-grid">
+                        <div class="stat-box">
+                            <span class="stat-val" id="total-samples">...</span>
+                            <span class="stat-label">Approved Samples</span>
+                        </div>
+                    </div>
+                    <p style="font-size: 0.8rem; color: var(--text-muted); line-height: 1.4;">
+                        Fine-tuning requires at least 5 approved samples from the Review Queue. More samples lead to better accuracy.
+                    </p>
+                </div>
+                
+                <div class="card">
+                    <h2>⚙️ Training Controls</h2>
+                    <div style="display: flex; flex-direction: column; gap: 1rem; margin-top: 1rem;">
+                        <button id="start-btn" class="btn" onclick="startTraining()">
+                            🚀 Start Fine-tuning
+                        </button>
+                        <button id="stop-btn" class="btn btn-danger" onclick="stopTraining()" disabled>
+                            🛑 Stop Process
+                        </button>
+                        <button id="activate-btn" class="btn btn-success" onclick="activateModel()" style="display:none; margin-top: 1rem;">
+                            ✨ Activate New Model
+                        </button>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="card console-card">
+                <div class="console-header">
+                    <h2>💻 Training Console</h2>
+                    <div id="status-badge" class="status-badge status-idle">IDLE</div>
+                </div>
+                <div id="console">System ready. Waiting for user to start training...</div>
+            </div>
+        </div>
+
+        <script>
+            let isTraining = false;
+            
+            async function updateStatus() {
+                const resp = await fetch('/api/train/status');
+                const data = await resp.json();
+                
+                const badge = document.getElementById('status-badge');
+                badge.innerText = data.status;
+                badge.className = `status-badge status-${data.status}`;
+                
+                const consoleElem = document.getElementById('console');
+                if (data.logs.length > 0) {
+                    consoleElem.innerHTML = data.logs.map(line => {
+                        let cls = 'log-info';
+                        if (line.includes('ERROR') || line.includes('FAILED')) cls = 'log-err';
+                        if (line.includes('WARN')) cls = 'log-warn';
+                        return `<div class="log-line ${cls}">${line}</div>`;
+                    }).join('');
+                    consoleElem.scrollTop = consoleElem.scrollHeight;
+                }
+                
+                isTraining = data.status === 'training';
+                document.getElementById('start-btn').disabled = isTraining;
+                document.getElementById('stop-btn').disabled = !isTraining;
+                
+                // Show activation button if completed
+                document.getElementById('activate-btn').style.display = (data.status === 'completed') ? 'flex' : 'none';
+            }
+
+            async function updateStats() {
+                const resp = await fetch('/api/dataset/stats');
+                const data = await resp.json();
+                document.getElementById('total-samples').innerText = data.total_samples;
+            }
+
+            async function startTraining() {
+                if(!confirm("Starting training will consume CPU resources. Proceed?")) return;
+                await fetch('/api/train/start', {method: 'POST'});
+                updateStatus();
+            }
+
+            async function stopTraining() {
+                if(!confirm("Stop training immediately? Progress will be lost.")) return;
+                await fetch('/api/train/stop', {method: 'POST'});
+            }
+
+            async function activateModel() {
+                if(!confirm("This will reload the AI engine with the new model weights. Live stream might stutter for a second. Proceed?")) return;
+                const resp = await fetch('/api/model/reload?version=pak_plates_v2', {method: 'POST'});
+                const data = await resp.json();
+                if(data.status === 'reloaded') alert("Success! New model is now active.");
+                else alert("Reload failed: " + data.message);
+            }
+
+            setInterval(updateStatus, 2000);
+            setInterval(updateStats, 5000);
+            updateStatus();
+            updateStats();
+        </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=content)
+
+@app.post("/api/train/start")
+async def start_training_api():
+    if training_manager.start():
+        return {"status": "ok", "message": "Training started"}
+    return {"status": "error", "message": "Training already in progress"}
+
+@app.post("/api/train/stop")
+async def stop_training_api():
+    if training_manager.stop():
+        return {"status": "ok", "message": "Training stopped"}
+    return {"status": "error", "message": "No active training to stop"}
+
+@app.get("/api/train/status")
+async def get_training_status_api():
+    return training_manager.get_status()
 
 if __name__ == "__main__":
     import uvicorn
